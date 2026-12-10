@@ -349,6 +349,12 @@ class Api:
         if idx is None or idx < 0 or idx >= len(self.nic_mods):
             return {"ok": False,
                     "msg": "无效的网卡索引（idx={0}, 可用网卡数={1}）".format(idx, len(self.nic_mods))}
+        # X2 永远不允许修改，不管当前连接走的是 X1 还是 X2；只有 X1 可改。
+        name = ""
+        if 0 <= idx < len(self.nic_data):
+            name = self.nic_data[idx].get("name", "")
+        if name.strip().upper().endswith("X2"):
+            return {"ok": False, "msg": "X2 网口禁止修改（仅 X1 网口可修改）"}
         active = self._is_active_nic(idx)
         if active and not force:
             return {"ok": False, "need_confirm": True,

@@ -233,14 +233,18 @@
   }
   function refreshNicLock(){
     var n = STATE.nics[STATE.idx] || {};
+    var locked = isX2(n.name);
     var dhcpOn = document.getElementById('nicDhcp').checked;
     ['nicIp','nicMask','nicGw'].forEach(function(id){
-      document.getElementById(id).disabled = dhcpOn;
+      document.getElementById(id).disabled = locked || dhcpOn;
     });
-    document.getElementById('nicDhcp').disabled = false;
-    document.getElementById('applyNic').disabled = false;
+    document.getElementById('nicDhcp').disabled = locked;
+    document.getElementById('applyNic').disabled = locked;
     var msg = document.getElementById('nicMsg');
-    if(n.ipv4 && n.ipv4 === STATE.devip){
+    if(locked){
+      msg.className = 'msg bad';
+      msg.textContent = 'X2 网口禁止修改（仅 X1 网口可修改）';
+    } else if(n.ipv4 && n.ipv4 === STATE.devip){
       msg.className = 'msg';
       msg.textContent = '当前连接网口：修改后连接会立即断开，需用新 IP 重新连接';
     } else {
@@ -309,6 +313,12 @@
 
   function applyNic(force){
     var idx = STATE.idx;
+    var cur = STATE.nics[idx] || {};
+    if(isX2(cur.name)){
+      var m0 = document.getElementById('nicMsg');
+      m0.className = 'msg bad'; m0.textContent = 'X2 网口禁止修改（仅 X1 网口可修改）';
+      return;
+    }
     var ip = document.getElementById('nicIp').value.trim();
     var mask = document.getElementById('nicMask').value.trim();
     var gw = document.getElementById('nicGw').value.trim();
