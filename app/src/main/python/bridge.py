@@ -262,7 +262,8 @@ class Api:
                 self.ams_net_id = c.read_ams_net_id()
             except Exception:
                 self.ams_net_id = None
-            return {"ok": True, "nics": nics, "time": t, "ams_net_id": self.ams_net_id}
+            return {"ok": True, "nics": nics, "time": t, "ams_net_id": self.ams_net_id,
+                    "endpoint": "{}:{}".format(c.scheme, c.port)}
         except Exception as e:
             return {"ok": False, "msg": "连接失败：{}".format(e)}
 

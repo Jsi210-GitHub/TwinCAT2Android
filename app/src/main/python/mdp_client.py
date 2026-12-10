@@ -23,6 +23,8 @@ import md4_patch  # noqa: E402  (patches hashlib for NTLM)
 import base64
 import struct
 import re
+import socket
+import ssl
 import http.client  # noqa: E402
 from ntlm_auth.ntlm import NtlmContext  # noqa: E402
 
@@ -54,6 +56,23 @@ def cstr_to_buf(s, size):
     return buf + b"\x00" * (size - len(buf))
 
 
+def _probe_mdp_endpoints(host, timeout=1.0):
+    """按 HTTP/80 -> HTTPS/443 顺序探测，返回所有可达端点。
+
+    两个端口都尝试：80 能连就优先用 80；80 不通（拒绝或丢包）自动落到 443。
+    两者都不可达时仍返回两个候选，让首次请求给出真实错误。
+    """
+    candidates = [(80, "http"), (443, "https")]
+    reachable = []
+    for port, scheme in candidates:
+        try:
+            with socket.create_connection((host, port), timeout=timeout):
+                reachable.append((port, scheme))
+        except OSError:
+            continue
+    return reachable or candidates
+
+
 class NtlmTransport:
     """Per-call NTLM-authenticated HTTP transport.
 
@@ -63,13 +82,26 @@ class NtlmTransport:
     self-contained connection.
     """
 
-    def __init__(self, host, port=80, user="Administrator", pw="1", domain="", timeout=30):
+    def __init__(self, host, port=80, user="Administrator", pw="1", domain="", timeout=30,
+                 scheme=None):
         self.host, self.port = host, port
         self.user, self.pw, self.domain = user, pw, domain
         self.timeout = timeout
+        self.scheme = scheme or ("https" if port == 443 else "http")
+        self._ssl_ctx = ssl._create_unverified_context() if self.scheme == "https" else None
+        if self._ssl_ctx is not None:
+            # WinCE 7 的 TLS 栈较老，允许旧式重协商，避免 Python 3.12+ 直接断连。
+            self._ssl_ctx.options |= getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0)
+
+    def _new_conn(self):
+        if self.scheme == "https":
+            return http.client.HTTPSConnection(
+                self.host, self.port, timeout=self.timeout, context=self._ssl_ctx
+            )
+        return http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
 
     def post(self, path, body, headers):
-        conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+        conn = self._new_conn()
         try:
             ctx = NtlmContext(self.user, self.pw, self.domain)
             t1 = ctx.step()
@@ -96,11 +128,29 @@ class NtlmTransport:
 
 
 class MdpClient:
-    def __init__(self, host, user="Administrator", pw="1", timeout=30):
+    def __init__(self, host, user="Administrator", pw="1", timeout=30, port=None, scheme=None):
         self.host = host
         self.base_path = "/MdpWebService/MdpWebService.dll"
-        self.tr = NtlmTransport(host, 80, user, pw, "", timeout)
+        self.user, self.pw, self.timeout = user, pw, timeout
+        if port is not None:
+            # 显式指定端口时只走该端点，不自动切换（便于调试）。
+            self._endpoints = [(port, scheme or ("https" if port == 443 else "http"))]
+        else:
+            self._endpoints = _probe_mdp_endpoints(host)
+        self._active = 0
+        self._transports = {}
+        self.tr = self._transport_for(self._endpoints[0])
+        self.port, self.scheme = self._endpoints[0]
         self._mods = None
+
+    def _transport_for(self, endpoint):
+        tr = self._transports.get(endpoint)
+        if tr is None:
+            port, scheme = endpoint
+            tr = NtlmTransport(self.host, port, self.user, self.pw, "",
+                               self.timeout, scheme=scheme)
+            self._transports[endpoint] = tr
+        return tr
 
     # --- low level SOAP -----------------------------------------------------
     def _soap(self, pairs):
@@ -112,13 +162,30 @@ class MdpClient:
                '</s:Body></s:Envelope>')
         h = {"Content-Type": "text/xml; charset=utf-8",
              "SOAPAction": f'"{MDP_NS}#ReadWrite"'}
-        status, data = self.tr.post(self.base_path, xml.encode("utf-8"), h)
-        if status != 200:
-            raise RuntimeError("MDP HTTP %d: %s" % (status, data[:200]))
-        m = re.search(r"<ppRdData[^>]*>(.*?)</ppRdData>", data.decode("utf-8", "replace"), re.S)
-        if not m:
-            raise RuntimeError("no ppRdData in response: " + data.decode("utf-8", "replace")[:300])
-        return base64.b64decode(m.group(1))
+        errors = []
+        for offset in range(len(self._endpoints)):
+            idx = (self._active + offset) % len(self._endpoints)
+            endpoint = self._endpoints[idx]
+            tr = self._transport_for(endpoint)
+            try:
+                status, data = tr.post(self.base_path, xml.encode("utf-8"), h)
+                if status != 200:
+                    raise RuntimeError("HTTP %d: %s" % (status, data[:200]))
+                m = re.search(r"<ppRdData[^>]*>(.*?)</ppRdData>",
+                              data.decode("utf-8", "replace"), re.S)
+                if not m:
+                    raise RuntimeError("no ppRdData: " + data.decode("utf-8", "replace")[:200])
+            except Exception as e:
+                errors.append("%s:%d -> %s" % (endpoint[1], endpoint[0], e))
+                continue
+            # 成功即记住该端点，后续请求不再重复试错。
+            self._active = idx
+            self.tr = tr
+            self.port, self.scheme = endpoint
+            return base64.b64decode(m.group(1))
+        raise RuntimeError("MDP 连接失败（已尝试 %s）：%s" % (
+            ", ".join("%s:%d" % (s, p) for p, s in self._endpoints),
+            " | ".join(errors)))
 
     # --- read ---------------------------------------------------------------
     def read(self, items):
