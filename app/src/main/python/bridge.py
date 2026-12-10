@@ -320,7 +320,22 @@ class Api:
         except Exception as e:
             return {"ok": False, "msg": "写入失败：{}".format(e)}
 
-    def apply_nic(self, idx, ip, subnet, gateway, dhcp):
+    def _is_active_nic(self, idx):
+        """判断该网卡是否就是当前连接使用的网口（按 IP 匹配，不能按 X1/X2 猜）。"""
+        if not (0 <= idx < len(self.nic_data)):
+            return False
+        nic_ip = (self.nic_data[idx].get("ipv4") or "").strip()
+        host = (self.client.host or "").strip() if self.client else ""
+        if not nic_ip or not host:
+            return False
+        if nic_ip == host:
+            return True
+        try:
+            return nic_ip == socket.gethostbyname(host)
+        except OSError:
+            return False
+
+    def apply_nic(self, idx, ip, subnet, gateway, dhcp, force=False):
         if not self.client:
             return {"ok": False, "msg": "未连接"}
         # 自愈：异常时序下模块列表可能为空，按需重读，避免“无效的网卡索引”
@@ -334,29 +349,46 @@ class Api:
         if idx is None or idx < 0 or idx >= len(self.nic_mods):
             return {"ok": False,
                     "msg": "无效的网卡索引（idx={0}, 可用网卡数={1}）".format(idx, len(self.nic_mods))}
-        name = ""
-        if 0 <= idx < len(self.nic_data):
-            name = self.nic_data[idx].get("name", "")
-        if name.strip().upper().endswith("X2"):
-            return {"ok": False,
-                    "msg": "X2 网口为当前连接网口，禁止修改（仅 X1 网口可修改）"}
+        active = self._is_active_nic(idx)
+        if active and not force:
+            return {"ok": False, "need_confirm": True,
+                    "msg": "这是当前连接网口（{}）。修改后连接会立即断开，需要用新 IP 重新连接。确认继续？".format(
+                        self.nic_data[idx].get("ipv4", ""))}
         mod = self.nic_mods[idx]
         if dhcp:
-            codes = self.client.write_nic(mod, dhcp=True)
+            try:
+                codes = self.client.write_nic(mod, dhcp=True)
+            except Exception as e:
+                if getattr(e, "post_sent", False):
+                    return {"ok": True, "reconnect_ip": None,
+                            "msg": "DHCP 指令已发出，设备断开连接（可能已生效）；请在设备获取新地址后重新连接"}
+                return {"ok": False, "msg": "DHCP 写入失败：{}".format(e)}
             if not all(code == 0 for code in codes):
                 return {"ok": False, "msg": "DHCP 写入返回错误码：{}".format(codes)}
-            return self._renew_and_report(mod, "已启用 DHCP（静态地址将被忽略）")
-        code = self.client.write_nic_service(mod, ip or "", subnet or "", gateway or "")
+            return self._renew_and_report(mod, "已启用 DHCP（静态地址将被忽略）", active, None)
+        try:
+            code = self.client.write_nic_service(mod, ip or "", subnet or "", gateway or "")
+        except Exception as e:
+            if getattr(e, "post_sent", False):
+                return {"ok": True, "reconnect_ip": ip,
+                        "msg": "IP 写入指令已发出，设备断开连接（可能已生效）；请用新 IP 重新连接"}
+            return {"ok": False, "msg": "IP 写入失败：{}".format(e)}
         if code != 0:
             return {"ok": False, "msg": "IP 写入返回错误码：0x{:08X}".format(code & 0xFFFFFFFF)}
-        return self._renew_and_report(mod, "静态 IP 已写入")
+        return self._renew_and_report(mod, "静态 IP 已写入", active, ip)
 
-    def _renew_and_report(self, mod, base_msg):
+    def _renew_and_report(self, mod, base_msg, active=False, new_ip=None):
         try:
             rc = self.client.write_nic_renew(mod)
         except Exception as e:
+            if active:
+                return {"ok": True, "reconnect_ip": new_ip,
+                        "msg": base_msg + "；当前连接网口已变更，连接会断开，请用新 IP 重新连接"}
             return {"ok": True,
                     "msg": base_msg + "，但网卡释放/续订调用异常（{}），可能仍需重启才能生效".format(e)}
+        if active:
+            return {"ok": True, "reconnect_ip": new_ip,
+                    "msg": base_msg + "；当前连接网口已变更，请用新 IP 重新连接（若未生效请重启设备）"}
         if rc == 0:
             return {"ok": True,
                     "msg": base_msg + "，并已执行网卡释放/续订，新设置已立即生效（无需断电重启）"}

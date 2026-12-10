@@ -131,6 +131,17 @@ public class JsBridge {
         }
     }
 
+    @android.webkit.JavascriptInterface
+    public String apply_nic_force(int idx, String ip, String subnet, String gateway, boolean dhcp) {
+        try {
+            return bridgeModule()
+                    .callAttr("apply_nic", idx, ip, subnet, gateway, dhcp, true)
+                    .toString();
+        } catch (Exception e) {
+            return err(e);
+        }
+    }
+
     /**
      * sntpServer / dtLocal 是字符串；sntpRefresh / timezone 可为空（JS 传 null），
      * 用 Integer（可空）接收，交给 Python 端 _as_int 规整。

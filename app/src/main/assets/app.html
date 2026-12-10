@@ -180,7 +180,7 @@
   </div>
 
 <script>
-  var STATE = { nics: [], idx: 0, time: null, tz: [] };
+  var STATE = { nics: [], idx: 0, time: null, tz: [], devip: '' };
   function showErr(msg){ document.getElementById('err').textContent = msg; }
   function showLoading(on){ document.getElementById('loading').style.display = on ? 'flex':'none'; }
 
@@ -196,6 +196,7 @@
       showLoading(false);
       if(!r.ok){ showErr(r.msg); return; }
       STATE.nics = r.nics; STATE.time = r.time; STATE.tz = r.time.timezones || [];
+      STATE.devip = ip;
       document.getElementById('devip').textContent = '设备：' + ip;
       document.getElementById('amsid').textContent = r.ams_net_id ? ('AMS NetId：' + r.ams_net_id) : 'AMS NetId：读取失败';
       buildNic(); buildTime();
@@ -230,20 +231,18 @@
     if(p.length !== 4) return false;
     return p.every(function(x){ return /^\d{1,3}$/.test(x) && +x >= 0 && +x <= 255; });
   }
-  function isX2(name){ return /X2/i.test(name || ''); }
   function refreshNicLock(){
     var n = STATE.nics[STATE.idx] || {};
-    var locked = isX2(n.name);
     var dhcpOn = document.getElementById('nicDhcp').checked;
     ['nicIp','nicMask','nicGw'].forEach(function(id){
-      document.getElementById(id).disabled = locked || dhcpOn;
+      document.getElementById(id).disabled = dhcpOn;
     });
-    document.getElementById('nicDhcp').disabled = locked;
-    document.getElementById('applyNic').disabled = locked;
+    document.getElementById('nicDhcp').disabled = false;
+    document.getElementById('applyNic').disabled = false;
     var msg = document.getElementById('nicMsg');
-    if(locked){
-      msg.className = 'msg bad';
-      msg.textContent = 'X2 网口为当前连接网口，禁止修改；仅 X1 网口可修改';
+    if(n.ipv4 && n.ipv4 === STATE.devip){
+      msg.className = 'msg';
+      msg.textContent = '当前连接网口：修改后连接会立即断开，需用新 IP 重新连接';
     } else {
       msg.className = 'msg'; msg.textContent = '';
     }
@@ -308,14 +307,8 @@
     }, 30);
   }
 
-  function applyNic(){
+  function applyNic(force){
     var idx = STATE.idx;
-    var cur = STATE.nics[idx] || {};
-    if(isX2(cur.name)){
-      var m0 = document.getElementById('nicMsg');
-      m0.className = 'msg bad'; m0.textContent = 'X2 网口禁止修改（仅 X1 网口可修改）';
-      return;
-    }
     var ip = document.getElementById('nicIp').value.trim();
     var mask = document.getElementById('nicMask').value.trim();
     var gw = document.getElementById('nicGw').value.trim();
@@ -328,10 +321,26 @@
     }
     msg.className='msg'; msg.textContent='写入中…';
     setTimeout(function(){
-      var r = JSON.parse(Android.apply_nic(idx, ip, mask, gw, dhcp));
+      var r = JSON.parse(force
+        ? Android.apply_nic_force(idx, ip, mask, gw, dhcp)
+        : Android.apply_nic(idx, ip, mask, gw, dhcp));
+      if(r.need_confirm){
+        if(confirm(r.msg)) applyNic(true);
+        else { msg.className='msg'; msg.textContent='已取消修改'; }
+        return;
+      }
       msg.className='msg ' + (r.ok?'ok':'bad');
       msg.textContent = r.msg;
-      if(r.ok) refreshDash();
+      if(r.ok){
+        if(r.reconnect_ip){
+          document.getElementById('ip').value = r.reconnect_ip;
+          setTimeout(function(){ back(); }, 1500);
+        } else if(r.reconnect_ip === null){
+          setTimeout(function(){ back(); }, 1500);
+        } else {
+          refreshDash();
+        }
+      }
     }, 30);
   }
 
