@@ -20,6 +20,14 @@ jobs:
           distribution: temurin
           java-version: 17
 
+      # Chaquopy 用构建机上的 Python 跑 pip。ubuntu-latest 现在默认 python3 是
+      # 3.14，pip 仍 import cgi（3.13 起已移除），会直接构建失败。
+      # 固定 3.12，与 app/build.gradle 的 python.version 保持一致。
+      - name: Set up Python 3.12 (Chaquopy build Python)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
       # setup-android 会：安装 cmdline-tools、导出 ANDROID_HOME、
       # 并通过 packages 输入自动安装所需组件并静默接受 license。
       - name: Set up Android SDK
@@ -76,8 +84,9 @@ jobs:
       # Chaquopy 的 pip 块需要构建机上有与 app 匹配的 Python（3.12）。
       - name: Check build Python (needed by Chaquopy pip)
         run: |
-          python3.12 --version || true
+          which python3 || true
           python3 --version || true
+          python3.12 --version || true
 
       # 构建 APK：仓库根存在 upload-keystore.jks 则打「已签名的 release 包」
       # （私有签名不会被 Play Protect 当风险应用删除，可正常点按安装）；否则退回 debug 包。
